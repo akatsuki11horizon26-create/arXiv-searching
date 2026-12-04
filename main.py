@@ -39,9 +39,9 @@ SHEET_TAB_NAME = "Master_Index"
 SCORE_THRESHOLD = 4
 BATCH_SIZE = 20
 STAGE2_BATCH_SIZE = 10
-# gemini-3.5-flash-lite is listed on Google's Free tier pricing.
-# Override via GitHub Actions only if a different eligible model is confirmed.
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+# Fixed to a model listed on Google's Gemini API Free tier.
+# Do not override this with a paid-only model.
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 API_MIN_INTERVAL_SECONDS = 5
 USER_AGENT = "arXiv-Physics-Review-Bot/1.1"
 # These fields are reviewed regardless of the model relevance score, to avoid
