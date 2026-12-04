@@ -13,12 +13,12 @@ Add these four values under **Settings → Secrets and variables → Actions →
 
 | Secret | Value |
 |---|---|
-| `GCP_SA_KEY` | Entire JSON key file for a Google Cloud service account |
+| `GOOGLE_OAUTH_TOKEN` | Entire contents of the locally generated OAuth `token.json` file (must include a refresh token) |
 | `GEMINI_API_KEY` | API key from Google AI Studio |
 | `DRIVE_FOLDER_ID` | ID of the destination Google Drive folder |
 | `SPREADSHEET_ID` | ID of the Google spreadsheet used as the master index |
 
-Enable the Google Drive API and Google Sheets API in the Google Cloud project. Share both the destination Drive folder and spreadsheet with the service account's `client_email` as **Editor**.
+Enable the Google Drive API and Google Sheets API in the Google Cloud project. Configure the OAuth consent screen and authorize the Google account that owns the destination Drive folder and spreadsheet. Generate the OAuth token with the Drive and Sheets scopes used by `main.py`.
 
 ## Behavior
 
