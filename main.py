@@ -1,0 +1,425 @@
+"""Daily arXiv screening and review pipeline.
+
+Secrets required:
+  GCP_SA_KEY, GEMINI_API_KEY, DRIVE_FOLDER_ID, SPREADSHEET_ID
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from html import unescape
+from typing import Any
+
+import feedparser
+from google import genai
+from google.genai import types
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
+import io
+
+CATEGORIES = [
+    "physics.soc-ph",
+    "cond-mat.soft",
+    "physics.bio-ph",
+    "cond-mat.stat-mech",
+    "nlin.AO",
+    "physics.flu-dyn",
+    "cs.RO",
+    "cs.MA",
+]
+JST = timezone(timedelta(hours=9))
+SHEET_TAB_NAME = "Master_Index"
+SCORE_THRESHOLD = 4
+BATCH_SIZE = 20
+USER_AGENT = "arXiv-Physics-Review-Bot/1.1"
+# These fields are reviewed regardless of the model relevance score, to avoid
+# filtering out the user's core Social Physics and Active Matter coverage.
+ALWAYS_REVIEW_CATEGORIES = {"physics.soc-ph", "cond-mat.soft"}
+
+
+def normalize_arxiv_id(raw_id: str) -> str:
+    raw = unescape(raw_id or "").strip()
+    match = re.search(r"(\d{4}\.\d{4,5}|[a-z\-]+(?:\.[A-Z]{2})?/\d{7})", raw)
+    if match:
+        return match.group(1)
+    return re.sub(r"v\d+$", "", raw.rstrip("/").split("/")[-1])
+
+
+def clean_text(value: str) -> str:
+    value = re.sub(r"<[^>]+>", " ", value or "")
+    return re.sub(r"\s+", " ", unescape(value)).strip()
+
+
+def paper_from_rss(entry: Any) -> dict | None:
+    link = entry.get("link", "") or entry.get("id", "")
+    paper_id = normalize_arxiv_id(link)
+    if not paper_id:
+        return None
+    tags = [t.get("term", "") for t in entry.get("tags", []) if t.get("term")]
+    summary = clean_text(entry.get("summary", ""))
+    summary = re.sub(r"^.*?Abstract:\s*", "", summary, flags=re.IGNORECASE)
+    return {
+        "arxiv_id": paper_id,
+        "title": clean_text(entry.get("title", "")),
+        "authors": clean_text(entry.get("author", "")),
+        "primary_cat": tags[0] if tags else "",
+        "all_cats": sorted(set(tags)),
+        "submit_date": entry.get("published", ""),
+        "abstract": summary,
+        "abs_url": f"https://arxiv.org/abs/{paper_id}",
+        "pdf_url": f"https://arxiv.org/pdf/{paper_id}.pdf",
+    }
+
+
+def fetch_rss_entries(categories: list[str]) -> list[dict]:
+    url = f"https://rss.arxiv.org/rss/{'+'.join(categories)}"
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=45) as response:
+        parsed = feedparser.parse(response.read())
+    papers: dict[str, dict] = {}
+    for entry in parsed.entries:
+        paper = paper_from_rss(entry)
+        if not paper:
+            continue
+        key = paper["arxiv_id"]
+        if key in papers:
+            papers[key]["all_cats"] = sorted(set(papers[key]["all_cats"]) | set(paper["all_cats"]))
+        else:
+            papers[key] = paper
+    return list(papers.values())
+
+
+def fetch_api_fallback(categories: list[str], days_back: int = 4) -> list[dict]:
+    """Fetch recent papers through arXiv API; respect its 3-second request interval."""
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(days=days_back)
+    date_query = (
+        f"submittedDate:[{start.strftime('%Y%m%d')}0000 TO "
+        f"{now.strftime('%Y%m%d')}2359]"
+    )
+    category_query = " OR ".join(f"cat:{cat}" for cat in categories)
+    query = f"({category_query}) AND {date_query}"
+    papers: dict[str, dict] = {}
+    offset, page_size = 0, 100
+    while True:
+        params = urllib.parse.urlencode({
+            "search_query": query,
+            "start": offset,
+            "max_results": page_size,
+            "sortBy": "submittedDate",
+            "sortOrder": "descending",
+        })
+        url = f"https://export.arxiv.org/api/query?{params}"
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        xml_bytes = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(request, timeout=45) as response:
+                    xml_bytes = response.read()
+                break
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(5 * (2 ** attempt))
+        root = ET.fromstring(xml_bytes)
+        ns = {"atom": "http://www.w3.org/2005/Atom"}
+        entries = root.findall("atom:entry", ns)
+        if not entries:
+            break
+        for entry in entries:
+            paper_id = normalize_arxiv_id(entry.findtext("atom:id", default="", namespaces=ns))
+            if not paper_id or paper_id in papers:
+                continue
+            cats = [
+                node.attrib.get("term", "")
+                for node in entry.findall("atom:category", ns)
+                if node.attrib.get("term")
+            ]
+            authors = ", ".join(
+                node.findtext("atom:name", default="", namespaces=ns)
+                for node in entry.findall("atom:author", ns)
+            )
+            papers[paper_id] = {
+                "arxiv_id": paper_id,
+                "title": clean_text(entry.findtext("atom:title", default="", namespaces=ns)),
+                "authors": authors,
+                "primary_cat": cats[0] if cats else "",
+                "all_cats": sorted(set(cats)),
+                "submit_date": entry.findtext("atom:published", default="", namespaces=ns),
+                "abstract": clean_text(entry.findtext("atom:summary", default="", namespaces=ns)),
+                "abs_url": f"https://arxiv.org/abs/{paper_id}",
+                "pdf_url": f"https://arxiv.org/pdf/{paper_id}.pdf",
+            }
+        if len(entries) < page_size:
+            break
+        offset += page_size
+        time.sleep(3.2)
+    return list(papers.values())
+
+
+def get_google_services():
+    raw_key = os.environ["GCP_SA_KEY"]
+    credentials_info = json.loads(raw_key)
+    credentials = service_account.Credentials.from_service_account_info(
+        credentials_info,
+        scopes=[
+            "https://www.googleapis.com/auth/drive",
+            "https://www.googleapis.com/auth/spreadsheets",
+        ],
+    )
+    return (
+        build("drive", "v3", credentials=credentials, cache_discovery=False),
+        build("sheets", "v4", credentials=credentials, cache_discovery=False),
+    )
+
+
+def ensure_sheet_and_get_existing_ids(sheets_service, spreadsheet_id: str) -> set[str]:
+    metadata = sheets_service.spreadsheets().get(spreadsheetId=spreadsheet_id).execute()
+    tabs = {sheet["properties"]["title"] for sheet in metadata.get("sheets", [])}
+    if SHEET_TAB_NAME not in tabs:
+        sheets_service.spreadsheets().batchUpdate(
+            spreadsheetId=spreadsheet_id,
+            body={"requests": [{"addSheet": {"properties": {"title": SHEET_TAB_NAME}}}]},
+        ).execute()
+
+    result = sheets_service.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id, range=f"{SHEET_TAB_NAME}!A:A"
+    ).execute()
+    values = result.get("values", [])
+    header = [
+        "arxiv_id", "title", "primary_cat", "all_cats", "submit_date",
+        "relevance_score", "stage1_summary", "abs_url", "processed_date",
+    ]
+    if not values:
+        sheets_service.spreadsheets().values().update(
+            spreadsheetId=spreadsheet_id,
+            range=f"{SHEET_TAB_NAME}!A1",
+            valueInputOption="RAW",
+            body={"values": [header]},
+        ).execute()
+        return set()
+    if values[0][0].strip().lower() != "arxiv_id":
+        raise RuntimeError(
+            f"{SHEET_TAB_NAME} exists but row 1 is not the expected arxiv_id header; "
+            "refusing to append into an unknown layout."
+        )
+    return {row[0].strip() for row in values[1:] if row and row[0].strip()}
+
+
+def screen_papers_stage1(client: genai.Client, papers: list[dict]) -> dict[str, dict]:
+    results: dict[str, dict] = {}
+    instruction = (
+        "あなたは物理学・非線形科学・ソフトロボティクスの専門調査員です。"
+        "各論文についてarxiv_id、score(1〜5)、one_line_summary(日本語80字以内)をJSONで返してください。"
+        "評価基準: 5=アクティブマター、振動駆動ロボット、非相反相互作用、集団運動、社会物理学に直結。"
+        "4=関連分野の重要な基礎数理・統計力学・流体力学・ソフトロボティクス手法。"
+        "3=周辺領域の基礎研究。2=関連性が薄い応用研究。1=対象領域外。"
+        "入力データにない内容を補わず、全IDを必ず1回ずつ返してください。"
+    )
+    schema = types.Schema(
+        type=types.Type.ARRAY,
+        items=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "arxiv_id": types.Schema(type=types.Type.STRING),
+                "score": types.Schema(type=types.Type.INTEGER),
+                "one_line_summary": types.Schema(type=types.Type.STRING),
+            },
+            required=["arxiv_id", "score", "one_line_summary"],
+        ),
+    )
+    for start in range(0, len(papers), BATCH_SIZE):
+        batch = papers[start:start + BATCH_SIZE]
+        expected = {paper["arxiv_id"] for paper in batch}
+        payload = [
+            {
+                "arxiv_id": paper["arxiv_id"],
+                "categories": paper["all_cats"],
+                "title": paper["title"],
+                "abstract": paper["abstract"],
+            }
+            for paper in batch
+        ]
+        last_error = None
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents=json.dumps(payload, ensure_ascii=False),
+                    config=types.GenerateContentConfig(
+                        system_instruction=instruction,
+                        response_mime_type="application/json",
+                        response_schema=schema,
+                        temperature=0.1,
+                    ),
+                )
+                if not response.text:
+                    raise RuntimeError("Gemini returned an empty Stage 1 response")
+                parsed = json.loads(response.text)
+                batch_results = {}
+                for item in parsed:
+                    paper_id = item["arxiv_id"]
+                    score = int(item["score"])
+                    if paper_id not in expected or paper_id in batch_results:
+                        raise ValueError(f"Unexpected or duplicate arXiv ID: {paper_id}")
+                    if score < 1 or score > 5:
+                        raise ValueError(f"Invalid relevance score for {paper_id}: {score}")
+                    batch_results[paper_id] = {
+                        "score": score,
+                        "one_line_summary": str(item["one_line_summary"]).strip(),
+                    }
+                missing = expected - set(batch_results)
+                if missing:
+                    raise ValueError(f"Stage 1 omitted IDs: {sorted(missing)}")
+                results.update(batch_results)
+                last_error = None
+                break
+            except Exception as error:
+                last_error = error
+                print(f"[Stage 1 retry {attempt + 1}/3] {error}")
+                if attempt < 2:
+                    time.sleep(5 * (2 ** attempt))
+        if last_error:
+            raise RuntimeError("Stage 1 failed; no partial ledger write was made.") from last_error
+        time.sleep(1.5)
+    return results
+
+
+def generate_detailed_review_stage2(
+    client: genai.Client, papers: list[dict], date_str_jst: str
+) -> str:
+    if not papers:
+        return (
+            f"# arXiv Physics 日次レビュー ({date_str_jst} JST)\n\n"
+            "本日の新規論文はありませんでした。\n"
+        )
+    prompt = f"""
+対象日: {date_str_jst} JST
+以下の論文について、物理学専攻の大学院生向けに日本語で構造化レビューを作成してください。
+
+【厳守事項】
+- アブストラクトに記載のない事項は推測しない。不明な項目は「アブストラクトからは不明」とする。
+- 原題、著者、投稿日、カテゴリ、arXiv URLを記載する。
+- 研究の問いと手法、主な結果と新規性、先行研究との違い、振動駆動多脚ロボット・アクティブマターとの関連を記載する。
+- 数式・スケーリング則は原文にある場合のみ説明し、推論と事実を区別する。
+- 論文ごとに見出しを分け、関連性の根拠を明示する。
+
+【論文データ】
+{json.dumps(papers, ensure_ascii=False, indent=2)}
+"""
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model="gemini-2.5-pro",
+                contents=prompt,
+                config=types.GenerateContentConfig(temperature=0.2),
+            )
+            if not response.text:
+                raise RuntimeError("Gemini returned an empty Stage 2 response")
+            return response.text
+        except Exception as error:
+            print(f"[Stage 2 retry {attempt + 1}/3] {error}")
+            if attempt < 2:
+                time.sleep(5 * (2 ** attempt))
+    raise RuntimeError("Stage 2 detailed review generation failed.")
+
+
+def append_to_sheet(sheets_service, spreadsheet_id: str, rows: list[list]) -> None:
+    if not rows:
+        return
+    sheets_service.spreadsheets().values().append(
+        spreadsheetId=spreadsheet_id,
+        range=f"{SHEET_TAB_NAME}!A1",
+        valueInputOption="RAW",
+        insertDataOption="INSERT_ROWS",
+        body={"values": rows},
+    ).execute()
+
+
+def upload_review_as_google_doc(
+    drive_service, folder_id: str, title: str, markdown_content: str
+) -> str:
+    metadata = {
+        "name": title,
+        "parents": [folder_id],
+        "mimeType": "application/vnd.google-apps.document",
+    }
+    media = MediaIoBaseUpload(
+        io.BytesIO(markdown_content.encode("utf-8")),
+        mimetype="text/markdown",
+        resumable=True,
+    )
+    created = drive_service.files().create(
+        body=metadata, media_body=media, fields="id,webViewLink"
+    ).execute()
+    return created.get("webViewLink", "")
+
+
+def main() -> None:
+    required = ["GCP_SA_KEY", "GEMINI_API_KEY", "DRIVE_FOLDER_ID", "SPREADSHEET_ID"]
+    missing = [name for name in required if not os.environ.get(name)]
+    if missing:
+        raise RuntimeError(f"Missing required environment variables: {', '.join(missing)}")
+
+    date_str_jst = datetime.now(JST).strftime("%Y-%m-%d")
+    drive_service, sheets_service = get_google_services()
+    spreadsheet_id = os.environ["SPREADSHEET_ID"]
+    folder_id = os.environ["DRIVE_FOLDER_ID"]
+    existing_ids = ensure_sheet_and_get_existing_ids(sheets_service, spreadsheet_id)
+    print(f"Existing indexed papers: {len(existing_ids)}")
+
+    try:
+        fetched = fetch_rss_entries(CATEGORIES)
+        if not fetched:
+            print("RSS returned no entries; falling back to arXiv API.")
+            fetched = fetch_api_fallback(CATEGORIES)
+    except Exception as error:
+        print(f"RSS failed ({error}); falling back to arXiv API.")
+        fetched = fetch_api_fallback(CATEGORIES)
+
+    new_papers = [paper for paper in fetched if paper["arxiv_id"] not in existing_ids]
+    print(f"Fetched: {len(fetched)}; new: {len(new_papers)}")
+    if not new_papers:
+        print("No new papers. Exiting successfully.")
+        return
+
+    gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    stage1 = screen_papers_stage1(gemini_client, new_papers)
+
+    ledger_rows = []
+    detailed = []
+    for paper in new_papers:
+        result = stage1[paper["arxiv_id"]]
+        score = result["score"]
+        paper_with_score = {
+            **paper,
+            "score": score,
+            "one_line_summary": result["one_line_summary"],
+        }
+        ledger_rows.append([
+            paper["arxiv_id"], paper["title"], paper["primary_cat"],
+            ",".join(paper["all_cats"]), paper["submit_date"], score,
+            result["one_line_summary"], paper["abs_url"], date_str_jst,
+        ])
+        categories = set(paper["all_cats"])
+        if score >= SCORE_THRESHOLD or categories.intersection(ALWAYS_REVIEW_CATEGORIES):
+            detailed.append(paper_with_score)
+
+    detailed.sort(key=lambda item: (-item["score"], item["arxiv_id"]))
+    review = generate_detailed_review_stage2(gemini_client, detailed, date_str_jst)
+    doc_title = f"arXiv_Digest_{date_str_jst}"
+    doc_url = upload_review_as_google_doc(drive_service, folder_id, doc_title, review)
+    append_to_sheet(sheets_service, spreadsheet_id, ledger_rows)
+    print(f"Indexed {len(ledger_rows)} papers.")
+    print(f"Detailed review contains {len(detailed)} papers: {doc_url}")
+
+
+if __name__ == "__main__":
+    main()
