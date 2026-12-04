@@ -32,4 +32,4 @@ Enable the Google Drive API and Google Sheets API in the Google Cloud project. S
 
 After configuring all four secrets and sharing the Google resources, run the workflow manually and inspect the Actions log, the `Master_Index` tab, and the generated Google Doc before relying on the daily schedule.
 
-The workflow has not been validated against live Google/Gemini credentials as part of repository setup.
+The workflow has not been validated against live Google/Gemini credentials as part of repository setup. The first manual run must be checked before relying on the daily schedule.
