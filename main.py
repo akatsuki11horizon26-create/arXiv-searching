@@ -248,7 +248,10 @@ def screen_papers_stage1(client: genai.Client, papers: list[dict]) -> dict[str, 
             for paper in batch
         ]
         last_error = None
-        for attempt in range(3):
+        max_attempts = 6
+        base_delay_seconds = 5
+        max_delay_seconds = 60
+        for attempt in range(max_attempts):
             try:
                 response = client.models.generate_content(
                     model="gemini-3.8-flash",
@@ -282,9 +285,11 @@ def screen_papers_stage1(client: genai.Client, papers: list[dict]) -> dict[str, 
                 break
             except Exception as error:
                 last_error = error
-                print(f"[Stage 1 retry {attempt + 1}/3] {error}")
-                if attempt < 2:
-                    time.sleep(5 * (2 ** attempt))
+                print(f"[Stage 1 attempt {attempt + 1}/{max_attempts}] {error}")
+                if attempt < max_attempts - 1:
+                    delay = min(base_delay_seconds * (2 ** attempt), max_delay_seconds)
+                    print(f"[Stage 1] Retrying in {delay} seconds.")
+                    time.sleep(delay)
         if last_error:
             raise RuntimeError("Stage 1 failed; no partial ledger write was made.") from last_error
         time.sleep(1.5)
