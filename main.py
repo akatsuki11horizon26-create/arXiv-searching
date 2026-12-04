@@ -280,6 +280,8 @@ def screen_papers_stage1(client: genai.Client, papers: list[dict]) -> dict[str, 
         "4=関連分野の重要な基礎数理・統計力学・流体力学・ソフトロボティクス手法。"
         "3=周辺領域の基礎研究。2=関連性が薄い応用研究。1=対象領域外。"
         "入力データにない内容を補わず、全IDを必ず1回ずつ返してください。"
+        "arxiv_idは入力された文字列を一切変更せず、そのまま返してください。"
+        "入力にないIDを追加したり、同じIDを複数回返したりしないでください。"
     )
     schema = types.Schema(
         type=types.Type.ARRAY,
@@ -293,9 +295,9 @@ def screen_papers_stage1(client: genai.Client, papers: list[dict]) -> dict[str, 
             required=["arxiv_id", "score", "one_line_summary"],
         ),
     )
-    for start in range(0, len(papers), BATCH_SIZE):
-        batch = papers[start:start + BATCH_SIZE]
-        expected = {paper["arxiv_id"] for paper in batch}
+
+    def request_and_collect(target_papers: list[dict]) -> dict[str, dict]:
+        expected = {paper["arxiv_id"] for paper in target_papers}
         payload = [
             {
                 "arxiv_id": paper["arxiv_id"],
@@ -303,7 +305,7 @@ def screen_papers_stage1(client: genai.Client, papers: list[dict]) -> dict[str, 
                 "title": paper["title"],
                 "abstract": paper["abstract"],
             }
-            for paper in batch
+            for paper in target_papers
         ]
         raw_text = call_gemini_with_retry(
             client,
@@ -315,21 +317,74 @@ def screen_papers_stage1(client: genai.Client, papers: list[dict]) -> dict[str, 
             ),
         )
         parsed = json.loads(raw_text)
-        batch_results = {}
+        if not isinstance(parsed, list):
+            raise ValueError("Stage 1 response must be a JSON array")
+
+        collected: dict[str, dict] = {}
         for item in parsed:
-            paper_id = item["arxiv_id"]
-            score = int(item["score"])
-            if paper_id not in expected or paper_id in batch_results:
-                raise ValueError(f"Unexpected or duplicate arXiv ID: {paper_id}")
+            if not isinstance(item, dict):
+                print("[Stage 1] Ignoring malformed response item.")
+                continue
+            # Accept canonical IDs, arXiv URLs, and version-suffixed IDs, but
+            # only when normalization maps to an ID in this exact request.
+            paper_id = normalize_arxiv_id(str(item.get("arxiv_id", "")))
+            if paper_id not in expected:
+                print(f"[Stage 1] Ignoring unexpected arXiv ID: {item.get('arxiv_id')!r}")
+                continue
+            if paper_id in collected:
+                print(f"[Stage 1] Ignoring duplicate arXiv ID: {paper_id}")
+                continue
+            try:
+                score = int(item["score"])
+            except (KeyError, TypeError, ValueError):
+                print(f"[Stage 1] Invalid score for {paper_id}; will retry this paper.")
+                continue
             if score < 1 or score > 5:
-                raise ValueError(f"Invalid relevance score for {paper_id}: {score}")
-            batch_results[paper_id] = {
+                print(f"[Stage 1] Out-of-range score for {paper_id}; will retry this paper.")
+                continue
+            summary = str(item.get("one_line_summary", "")).strip()
+            if not summary:
+                print(f"[Stage 1] Missing summary for {paper_id}; will retry this paper.")
+                continue
+            collected[paper_id] = {
                 "score": score,
-                "one_line_summary": str(item["one_line_summary"]).strip(),
+                "one_line_summary": summary,
             }
-        missing = expected - set(batch_results)
+        return collected
+
+    for start in range(0, len(papers), BATCH_SIZE):
+        batch = papers[start:start + BATCH_SIZE]
+        batch_results = request_and_collect(batch)
+        missing = [paper for paper in batch if paper["arxiv_id"] not in batch_results]
+
+        # A malformed/duplicated model response must not discard the whole
+        # 20-paper batch. Retry only unresolved papers individually, so their
+        # identity is unambiguous and no score can be assigned to the wrong ID.
+        for recovery_attempt in range(1, 3):
+            if not missing:
+                break
+            print(
+                f"[Stage 1] Recovering {len(missing)} missing/invalid papers "
+                f"(attempt {recovery_attempt}/2) with individual requests."
+            )
+            still_missing = []
+            for paper in missing:
+                recovered = request_and_collect([paper])
+                if paper["arxiv_id"] in recovered:
+                    batch_results.update(recovered)
+                else:
+                    still_missing.append(paper)
+                if paper is not missing[-1]:
+                    time.sleep(API_MIN_INTERVAL_SECONDS)
+            missing = still_missing
+
         if missing:
-            raise ValueError(f"Stage 1 omitted IDs: {sorted(missing)}")
+            missing_ids = [paper["arxiv_id"] for paper in missing]
+            raise ValueError(
+                "Stage 1 could not obtain valid results after individual retries "
+                f"for arXiv IDs: {missing_ids}"
+            )
+
         results.update(batch_results)
         print(f"[Stage 1] Screened {len(results)}/{len(papers)} papers.")
         if start + BATCH_SIZE < len(papers):
