@@ -1,7 +1,7 @@
 """Daily arXiv screening and review pipeline.
 
 Secrets required:
-  GCP_SA_KEY, GEMINI_API_KEY, DRIVE_FOLDER_ID, SPREADSHEET_ID
+  GOOGLE_OAUTH_TOKEN, GEMINI_API_KEY, DRIVE_FOLDER_ID, SPREADSHEET_ID
 """
 from __future__ import annotations
 
@@ -19,7 +19,8 @@ from typing import Any
 import feedparser
 from google import genai
 from google.genai import types
-from google.oauth2 import service_account
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseUpload
 import io
@@ -170,15 +171,26 @@ def fetch_api_fallback(categories: list[str], days_back: int = 4) -> list[dict]:
 
 
 def get_google_services():
-    raw_key = os.environ["GCP_SA_KEY"]
-    credentials_info = json.loads(raw_key)
-    credentials = service_account.Credentials.from_service_account_info(
-        credentials_info,
+    """Build Drive and Sheets clients using a user-authorized OAuth refresh token."""
+    raw_token = os.environ.get("GOOGLE_OAUTH_TOKEN")
+    if not raw_token:
+        raise RuntimeError("Missing required environment variable: GOOGLE_OAUTH_TOKEN")
+
+    credentials = Credentials.from_authorized_user_info(
+        json.loads(raw_token),
         scopes=[
             "https://www.googleapis.com/auth/drive",
             "https://www.googleapis.com/auth/spreadsheets",
         ],
     )
+    if not credentials.valid:
+        if not credentials.expired or not credentials.refresh_token:
+            raise RuntimeError(
+                "Google OAuth credentials are invalid or lack a refresh token. "
+                "Re-run the local OAuth authorization and update GOOGLE_OAUTH_TOKEN."
+            )
+        credentials.refresh(Request())
+
     return (
         build("drive", "v3", credentials=credentials, cache_discovery=False),
         build("sheets", "v4", credentials=credentials, cache_discovery=False),
@@ -514,7 +526,7 @@ def upload_review_as_google_doc(
 
 
 def main() -> None:
-    required = ["GCP_SA_KEY", "GEMINI_API_KEY", "DRIVE_FOLDER_ID", "SPREADSHEET_ID"]
+    required = ["GOOGLE_OAUTH_TOKEN", "GEMINI_API_KEY", "DRIVE_FOLDER_ID", "SPREADSHEET_ID"]
     missing = [name for name in required if not os.environ.get(name)]
     if missing:
         raise RuntimeError(f"Missing required environment variables: {', '.join(missing)}")
