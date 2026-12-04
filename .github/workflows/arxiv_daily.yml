@@ -35,4 +35,6 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
           SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          # Flush logs immediately so step timestamps reflect real progress.
+          PYTHONUNBUFFERED: "1"
         run: python main.py

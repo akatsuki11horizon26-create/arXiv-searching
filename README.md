@@ -24,9 +24,26 @@ Enable the Google Drive API and Google Sheets API in the Google Cloud project. C
 
 - Categories: `physics.soc-ph`, `cond-mat.soft`, `physics.bio-ph`, `cond-mat.stat-mech`, `nlin.AO`, `physics.flu-dyn`, `cs.RO`, and `cs.MA`.
 - Duplicate detection uses the version-independent arXiv ID.
-- Gemini 2.5 Flash scores all new papers (1–5) and produces an index summary.
-- Gemini 2.5 Pro reviews papers scoring 4 or 5, plus **all** papers tagged `physics.soc-ph` or `cond-mat.soft` regardless of score.
+- Gemini (`gemini-3.5-flash-lite`, free tier) scores all new papers (1–5) and produces an index summary.
+- Gemini then reviews papers scoring 4 or 5, plus **all** papers tagged `physics.soc-ph` or `cond-mat.soft` regardless of score.
 - An incomplete or invalid Stage 1 response fails the run rather than silently assigning a low score.
+
+## Saving to Drive and Sheets (`storage.py`)
+
+- Every Google API attempt uses a freshly built client and HTTP connection (120 s socket timeout), so a connection opened before the long Gemini stages is never reused.
+- Transient failures (`BrokenPipeError`, connection resets, timeouts, HTTP 429/500/502/503/504, Drive rate-limit 403) are retried up to 5 times with exponential backoff. Other errors fail immediately.
+- The Google Doc is saved **before** the Sheets ledger. A paper is marked as processed only after its review is in Drive.
+- Re-running is safe:
+  - Sheets: existing arXiv IDs are re-read before every append and only missing IDs are written; the result is verified afterwards.
+  - Drive: each digest stores a key derived from the set of arXiv IDs it covers (`properties.arxivDigestKey`). If a run saved the Doc but failed before Sheets, the next run finds that Doc, skips Stage 2 (saving Gemini quota) and only writes the ledger. A same-named file without this key is never overwritten; the new Doc gets a ` (2)` suffix.
+- The log ends with a `=== Save summary ===` block showing the Drive URL and the number of rows written.
+
+## Tests
+
+```
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
 
 ## First run
 
