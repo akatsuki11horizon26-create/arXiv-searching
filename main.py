@@ -251,7 +251,7 @@ def screen_papers_stage1(client: genai.Client, papers: list[dict]) -> dict[str, 
         for attempt in range(3):
             try:
                 response = client.models.generate_content(
-                    model="gemini-2.5-flash",
+                    model="gemini-3.8-flash",
                     contents=json.dumps(payload, ensure_ascii=False),
                     config=types.GenerateContentConfig(
                         system_instruction=instruction,
@@ -317,7 +317,7 @@ def generate_detailed_review_stage2(
     for attempt in range(3):
         try:
             response = client.models.generate_content(
-                model="gemini-2.5-pro",
+                model="gemini-3.1-pro-preview",
                 contents=prompt,
                 config=types.GenerateContentConfig(temperature=0.2),
             )
