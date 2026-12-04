@@ -21,9 +21,8 @@ from google import genai
 from google.genai import types
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
-import io
+
+import storage
 
 CATEGORIES = [
     "physics.soc-ph",
@@ -170,8 +169,13 @@ def fetch_api_fallback(categories: list[str], days_back: int = 4) -> list[dict]:
     return list(papers.values())
 
 
-def get_google_services():
-    """Build Drive and Sheets clients using a user-authorized OAuth refresh token."""
+def get_google_credentials() -> Credentials:
+    """Load user-authorized OAuth credentials and refresh the access token.
+
+    API clients are *not* built here: storage.py builds a fresh client (and
+    HTTP connection) for every save attempt, so a connection opened at
+    start-up is never reused after the long Gemini stages.
+    """
     raw_token = os.environ.get("GOOGLE_OAUTH_TOKEN")
     if not raw_token:
         raise RuntimeError("Missing required environment variable: GOOGLE_OAUTH_TOKEN")
@@ -189,45 +193,10 @@ def get_google_services():
                 "Google OAuth credentials are invalid or lack a refresh token. "
                 "Re-run the local OAuth authorization and update GOOGLE_OAUTH_TOKEN."
             )
-        credentials.refresh(Request())
-
-    return (
-        build("drive", "v3", credentials=credentials, cache_discovery=False),
-        build("sheets", "v4", credentials=credentials, cache_discovery=False),
-    )
-
-
-def ensure_sheet_and_get_existing_ids(sheets_service, spreadsheet_id: str) -> set[str]:
-    metadata = sheets_service.spreadsheets().get(spreadsheetId=spreadsheet_id).execute()
-    tabs = {sheet["properties"]["title"] for sheet in metadata.get("sheets", [])}
-    if SHEET_TAB_NAME not in tabs:
-        sheets_service.spreadsheets().batchUpdate(
-            spreadsheetId=spreadsheet_id,
-            body={"requests": [{"addSheet": {"properties": {"title": SHEET_TAB_NAME}}}]},
-        ).execute()
-
-    result = sheets_service.spreadsheets().values().get(
-        spreadsheetId=spreadsheet_id, range=f"{SHEET_TAB_NAME}!A:A"
-    ).execute()
-    values = result.get("values", [])
-    header = [
-        "arxiv_id", "title", "primary_cat", "all_cats", "submit_date",
-        "relevance_score", "stage1_summary", "abs_url", "processed_date",
-    ]
-    if not values:
-        sheets_service.spreadsheets().values().update(
-            spreadsheetId=spreadsheet_id,
-            range=f"{SHEET_TAB_NAME}!A1",
-            valueInputOption="RAW",
-            body={"values": [header]},
-        ).execute()
-        return set()
-    if values[0][0].strip().lower() != "arxiv_id":
-        raise RuntimeError(
-            f"{SHEET_TAB_NAME} exists but row 1 is not the expected arxiv_id header; "
-            "refusing to append into an unknown layout."
-        )
-    return {row[0].strip() for row in values[1:] if row and row[0].strip()}
+        # Network failures during refresh are retried; RefreshError
+        # (e.g. revoked token) is not, so it still fails fast.
+        storage.run_with_retry(lambda _: credentials.refresh(Request()), "OAuth refresh")
+    return credentials
 
 
 def is_retryable_gemini_error(error: Exception) -> bool:
@@ -494,37 +463,6 @@ def generate_detailed_review_stage2(
             time.sleep(API_MIN_INTERVAL_SECONDS)
     return "\n\n---\n\n".join(sections) + "\n"
 
-def append_to_sheet(sheets_service, spreadsheet_id: str, rows: list[list]) -> None:
-    if not rows:
-        return
-    sheets_service.spreadsheets().values().append(
-        spreadsheetId=spreadsheet_id,
-        range=f"{SHEET_TAB_NAME}!A1",
-        valueInputOption="RAW",
-        insertDataOption="INSERT_ROWS",
-        body={"values": rows},
-    ).execute()
-
-
-def upload_review_as_google_doc(
-    drive_service, folder_id: str, title: str, markdown_content: str
-) -> str:
-    metadata = {
-        "name": title,
-        "parents": [folder_id],
-        "mimeType": "application/vnd.google-apps.document",
-    }
-    media = MediaIoBaseUpload(
-        io.BytesIO(markdown_content.encode("utf-8")),
-        mimetype="text/markdown",
-        resumable=True,
-    )
-    created = drive_service.files().create(
-        body=metadata, media_body=media, fields="id,webViewLink"
-    ).execute()
-    return created.get("webViewLink", "")
-
-
 def main() -> None:
     required = ["GOOGLE_OAUTH_TOKEN", "GEMINI_API_KEY", "DRIVE_FOLDER_ID", "SPREADSHEET_ID"]
     missing = [name for name in required if not os.environ.get(name)]
@@ -532,10 +470,12 @@ def main() -> None:
         raise RuntimeError(f"Missing required environment variables: {', '.join(missing)}")
 
     date_str_jst = datetime.now(JST).strftime("%Y-%m-%d")
-    drive_service, sheets_service = get_google_services()
+    credentials = get_google_credentials()
     spreadsheet_id = os.environ["SPREADSHEET_ID"]
     folder_id = os.environ["DRIVE_FOLDER_ID"]
-    existing_ids = ensure_sheet_and_get_existing_ids(sheets_service, spreadsheet_id)
+    existing_ids = storage.ensure_sheet_and_get_existing_ids(
+        credentials, spreadsheet_id, SHEET_TAB_NAME
+    )
     print(f"Existing indexed papers: {len(existing_ids)}")
 
     try:
@@ -552,6 +492,17 @@ def main() -> None:
     if not new_papers:
         print("No new papers. Exiting successfully.")
         return
+
+    # A digest for exactly this set of unindexed papers may already exist if
+    # a previous run saved the Doc but failed before the Sheets write. Reuse
+    # it instead of spending free-tier Gemini quota on Stage 2 again.
+    key = storage.digest_key(paper["arxiv_id"] for paper in new_papers)
+    existing_digest = storage.find_existing_digest(credentials, folder_id, key)
+    if existing_digest:
+        print(
+            f"[Drive] Digest for these {len(new_papers)} papers already exists "
+            f"({existing_digest.title}): {existing_digest.url}. Stage 2 will be skipped."
+        )
 
     gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     stage1 = screen_papers_stage1(gemini_client, new_papers)
@@ -574,14 +525,49 @@ def main() -> None:
         categories = set(paper["all_cats"])
         if score >= SCORE_THRESHOLD or categories.intersection(ALWAYS_REVIEW_CATEGORIES):
             detailed.append(paper_with_score)
-
     detailed.sort(key=lambda item: (-item["score"], item["arxiv_id"]))
-    review = generate_detailed_review_stage2(gemini_client, detailed, date_str_jst)
-    doc_title = f"arXiv_Digest_{date_str_jst}"
-    doc_url = upload_review_as_google_doc(drive_service, folder_id, doc_title, review)
-    append_to_sheet(sheets_service, spreadsheet_id, ledger_rows)
-    print(f"Indexed {len(ledger_rows)} papers.")
-    print(f"Detailed review contains {len(detailed)} papers: {doc_url}")
+
+    # Save order is deliberate: the Doc first, then the ledger. A paper is
+    # only marked as processed in Sheets once its review is safely in Drive;
+    # the reverse order would make a Drive failure lose reviews permanently.
+    drive_status = "not attempted"
+    sheets_status = "not attempted"
+    try:
+        if existing_digest:
+            digest = existing_digest
+            drive_status = f"REUSED existing digest '{digest.title}' {digest.url}"
+        else:
+            review = generate_detailed_review_stage2(gemini_client, detailed, date_str_jst)
+            drive_status = "FAILED"
+            digest = storage.save_digest(
+                credentials, folder_id, f"arXiv_Digest_{date_str_jst}", review,
+                key=key, date_str=date_str_jst,
+            )
+            verb = "CREATED" if digest.created else "REUSED"
+            drive_status = (
+                f"{verb} '{digest.title}' ({len(detailed)} detailed reviews) {digest.url}"
+            )
+        print(f"[Drive] {drive_status}")
+
+        sheets_status = "FAILED"
+        sheets_result = storage.append_new_rows(
+            credentials, spreadsheet_id, SHEET_TAB_NAME, ledger_rows
+        )
+        sheets_status = (
+            f"OK: appended {sheets_result.appended} rows "
+            f"({sheets_result.already_present} already present; "
+            f"all {sheets_result.requested} IDs verified in {SHEET_TAB_NAME})"
+        )
+        print(f"[Sheets] {sheets_status}")
+    finally:
+        print("=== Save summary ===")
+        print(f"Drive : {drive_status}")
+        print(f"Sheets: {sheets_status}")
+        if drive_status == "FAILED" and sheets_status == "not attempted":
+            print(
+                "Sheets was intentionally skipped because the review could not be "
+                "saved; re-running will retry both without duplicating data."
+            )
 
 
 if __name__ == "__main__":
