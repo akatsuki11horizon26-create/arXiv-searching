@@ -28,6 +28,13 @@ Enable the Google Drive API and Google Sheets API in the Google Cloud project. C
 - Gemini then reviews papers scoring 4 or 5, plus **all** papers tagged `physics.soc-ph` or `cond-mat.soft` regardless of score.
 - An incomplete or invalid Stage 1 response fails the run rather than silently assigning a low score.
 
+## Request pacing
+
+- Gemini batches (Stage 1) and review chunks (Stage 2) run concurrently, up to `GEMINI_MAX_CONCURRENCY` at a time (default `3`).
+- Every Gemini request, retries included, first takes a slot from one shared limiter, so request starts are at least `GEMINI_MIN_INTERVAL_SECONDS` apart (default `5`, i.e. at most 12 requests per minute). The total number of requests per run is unchanged, so daily quota use is the same. Both values can be overridden as environment variables if your Gemini tier allows a different rate.
+- The order of reviews in the Doc does not depend on which request finishes first.
+- arXiv is never called concurrently: the RSS feed is a single request, and the API fallback pages through results one request at a time, at least 3 seconds apart, as arXiv's API terms require.
+
 ## Saving to Drive and Sheets (`storage.py`)
 
 - Every Google API attempt uses a freshly built client and HTTP connection (120 s socket timeout), so a connection opened before the long Gemini stages is never reused.

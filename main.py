@@ -8,13 +8,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from html import unescape
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 import feedparser
 from google import genai
@@ -42,7 +44,13 @@ STAGE2_BATCH_SIZE = 10
 # gemini-3.5-flash-lite is listed on Google's Free tier pricing.
 # Override via GitHub Actions only if a different eligible model is confirmed.
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-API_MIN_INTERVAL_SECONDS = 5
+# Gemini requests run concurrently, but every request (including retries) must
+# first take a slot from a shared limiter, so request *starts* stay at least
+# this many seconds apart across all threads (5 s => at most 12 requests/min).
+# arXiv is never called from these threads: RSS/API fetching stays sequential
+# and keeps its own 3-second spacing in fetch_api_fallback().
+API_MIN_INTERVAL_SECONDS = float(os.environ.get("GEMINI_MIN_INTERVAL_SECONDS", "5"))
+GEMINI_MAX_CONCURRENCY = max(1, int(os.environ.get("GEMINI_MAX_CONCURRENCY", "3")))
 USER_AGENT = "arXiv-Physics-Review-Bot/1.1"
 # These fields are reviewed regardless of the model relevance score, to avoid
 # filtering out the user's core Social Physics and Active Matter coverage.
@@ -199,6 +207,64 @@ def get_google_credentials() -> Credentials:
     return credentials
 
 
+class RateLimiter:
+    """Thread-safe spacing of request starts: at most one start per interval."""
+
+    def __init__(
+        self,
+        interval_seconds: float,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.interval = max(0.0, interval_seconds)
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._next_slot: float | None = None
+
+    def wait(self) -> None:
+        # Reserve a slot under the lock, then sleep outside it so other
+        # threads can reserve the following slots immediately.
+        with self._lock:
+            now = self._clock()
+            slot = now if self._next_slot is None else max(now, self._next_slot)
+            self._next_slot = slot + self.interval
+        delay = slot - now
+        if delay > 0:
+            self._sleep(delay)
+
+
+GEMINI_RATE_LIMITER = RateLimiter(API_MIN_INTERVAL_SECONDS)
+
+T = TypeVar("T")
+R = TypeVar("R")
+
+
+def run_in_parallel(
+    func: Callable[[T], R], items: list[T], max_workers: int = GEMINI_MAX_CONCURRENCY
+) -> list[R]:
+    """Run func over items concurrently and return results in input order.
+
+    On the first failure, work that has not started yet is cancelled, the
+    in-flight calls are allowed to finish, and the original error is raised.
+    """
+    if not items:
+        return []
+    workers = max(1, min(max_workers, len(items)))
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gemini")
+    try:
+        futures = [executor.submit(func, item) for item in items]
+        done, _ = wait(futures, return_when=FIRST_EXCEPTION)
+        for future in futures:
+            if future in done and future.exception() is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
+                raise future.exception()
+        return [future.result() for future in futures]
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
 def is_retryable_gemini_error(error: Exception) -> bool:
     """Retry only transient API/service errors; fail fast on billing and bad requests."""
     message = str(error).lower()
@@ -232,6 +298,7 @@ def call_gemini_with_retry(client: genai.Client, *, contents: str, config):
     base_delay_seconds = 10
     max_delay_seconds = 120
     for attempt in range(max_attempts):
+        GEMINI_RATE_LIMITER.wait()
         try:
             response = client.models.generate_content(
                 model=GEMINI_MODEL,
@@ -333,14 +400,18 @@ def screen_papers_stage1(client: genai.Client, papers: list[dict]) -> dict[str, 
             }
         return collected
 
-    for start in range(0, len(papers), BATCH_SIZE):
-        batch = papers[start:start + BATCH_SIZE]
+    progress_lock = threading.Lock()
+    screened = 0
+
+    def screen_batch(batch: list[dict]) -> dict[str, dict]:
+        nonlocal screened
         batch_results = request_and_collect(batch)
         missing = [paper for paper in batch if paper["arxiv_id"] not in batch_results]
 
         # A malformed/duplicated model response must not discard the whole
         # 20-paper batch. Retry only unresolved papers individually, so their
         # identity is unambiguous and no score can be assigned to the wrong ID.
+        # Request spacing is enforced by GEMINI_RATE_LIMITER.
         for recovery_attempt in range(1, 3):
             if not missing:
                 break
@@ -355,8 +426,6 @@ def screen_papers_stage1(client: genai.Client, papers: list[dict]) -> dict[str, 
                     batch_results.update(recovered)
                 else:
                     still_missing.append(paper)
-                if paper is not missing[-1]:
-                    time.sleep(API_MIN_INTERVAL_SECONDS)
             missing = still_missing
 
         if missing:
@@ -366,10 +435,14 @@ def screen_papers_stage1(client: genai.Client, papers: list[dict]) -> dict[str, 
                 f"for arXiv IDs: {missing_ids}"
             )
 
+        with progress_lock:
+            screened += len(batch)
+            print(f"[Stage 1] Screened {screened}/{len(papers)} papers.")
+        return batch_results
+
+    batches = [papers[start:start + BATCH_SIZE] for start in range(0, len(papers), BATCH_SIZE)]
+    for batch_results in run_in_parallel(screen_batch, batches):
         results.update(batch_results)
-        print(f"[Stage 1] Screened {len(results)}/{len(papers)} papers.")
-        if start + BATCH_SIZE < len(papers):
-            time.sleep(API_MIN_INTERVAL_SECONDS)
     return results
 
 def generate_detailed_review_stage2(
@@ -379,10 +452,18 @@ def generate_detailed_review_stage2(
     if not papers:
         return header + "本日の新規論文はありませんでした。\n"
 
-    sections = [header]
-    total_chunks = (len(papers) + STAGE2_BATCH_SIZE - 1) // STAGE2_BATCH_SIZE
-    for chunk_index, start in enumerate(range(0, len(papers), STAGE2_BATCH_SIZE), start=1):
-        batch = papers[start:start + STAGE2_BATCH_SIZE]
+    chunks = [
+        papers[start:start + STAGE2_BATCH_SIZE]
+        for start in range(0, len(papers), STAGE2_BATCH_SIZE)
+    ]
+    total_chunks = len(chunks)
+    progress_lock = threading.Lock()
+    reviewed_papers = 0
+    reviewed_chunks = 0
+
+    def review_chunk(indexed_batch: tuple[int, list[dict]]) -> list[str]:
+        nonlocal reviewed_papers, reviewed_chunks
+        chunk_index, batch = indexed_batch
         expected_ids = [paper["arxiv_id"] for paper in batch]
         prompt = f"""
 対象日: {date_str_jst} JST
@@ -444,8 +525,6 @@ def generate_detailed_review_stage2(
                     recovered_sections.append(recovered_text.strip())
                 else:
                     still_missing.append(paper_id)
-                if paper_id != missing_ids[-1]:
-                    time.sleep(API_MIN_INTERVAL_SECONDS)
             missing_ids = still_missing
 
         if missing_ids:
@@ -453,14 +532,20 @@ def generate_detailed_review_stage2(
                 f"Stage 2 could not recover required arXiv IDs in chunk "
                 f"{chunk_index}/{total_chunks} after individual retries: {missing_ids}"
             )
-        sections.append(text.strip())
-        sections.extend(recovered_sections)
-        print(
-            f"[Stage 2] Reviewed {min(start + len(batch), len(papers))}/"
-            f"{len(papers)} papers ({chunk_index}/{total_chunks} chunks)."
-        )
-        if start + STAGE2_BATCH_SIZE < len(papers):
-            time.sleep(API_MIN_INTERVAL_SECONDS)
+        with progress_lock:
+            reviewed_papers += len(batch)
+            reviewed_chunks += 1
+            print(
+                f"[Stage 2] Reviewed {reviewed_papers}/{len(papers)} papers "
+                f"({reviewed_chunks}/{total_chunks} chunks; finished chunk {chunk_index})."
+            )
+        return [text.strip(), *recovered_sections]
+
+    # Chunks finish out of order; run_in_parallel returns them in input order,
+    # so the Doc keeps the same score-sorted section order as before.
+    sections = [header]
+    for chunk_sections in run_in_parallel(review_chunk, list(enumerate(chunks, start=1))):
+        sections.extend(chunk_sections)
     return "\n\n---\n\n".join(sections) + "\n"
 
 def main() -> None:
