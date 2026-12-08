@@ -169,6 +169,20 @@ def fetch_api_fallback(categories: list[str], days_back: int = 4) -> list[dict]:
     return list(papers.values())
 
 
+def ledger_row(paper: dict, stage1_result: dict, date_str_jst: str) -> list:
+    """One Master_Index row, in the column order of storage.SHEET_HEADER.
+
+    authors/abstract are the arXiv metadata verbatim (not model output), so a
+    reviewer can check the Gemini drafts against the source text.
+    """
+    return [
+        paper["arxiv_id"], paper["title"], paper["primary_cat"],
+        ",".join(paper["all_cats"]), paper["submit_date"], stage1_result["score"],
+        stage1_result["one_line_summary"], paper["abs_url"], date_str_jst,
+        paper.get("authors", ""), paper.get("abstract", ""),
+    ]
+
+
 def get_google_credentials() -> Credentials:
     """Load user-authorized OAuth credentials and refresh the access token.
 
@@ -517,11 +531,7 @@ def main() -> None:
             "score": score,
             "one_line_summary": result["one_line_summary"],
         }
-        ledger_rows.append([
-            paper["arxiv_id"], paper["title"], paper["primary_cat"],
-            ",".join(paper["all_cats"]), paper["submit_date"], score,
-            result["one_line_summary"], paper["abs_url"], date_str_jst,
-        ])
+        ledger_rows.append(ledger_row(paper, result, date_str_jst))
         categories = set(paper["all_cats"])
         if score >= SCORE_THRESHOLD or categories.intersection(ALWAYS_REVIEW_CATEGORIES):
             detailed.append(paper_with_score)

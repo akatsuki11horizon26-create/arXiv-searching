@@ -47,7 +47,13 @@ RETRYABLE_403_REASONS = {"rateLimitExceeded", "userRateLimitExceeded"}
 SHEET_HEADER = [
     "arxiv_id", "title", "primary_cat", "all_cats", "submit_date",
     "relevance_score", "stage1_summary", "abs_url", "processed_date",
+    # Verbatim arXiv metadata, so downstream reviewers can check claims
+    # against the source text without fetching arxiv.org again.
+    "authors", "abstract",
 ]
+# Google Sheets rejects cells longer than 50,000 characters. Abstracts are far
+# shorter, but large-collaboration author lists can exceed it.
+MAX_CELL_CHARS = 45_000
 DIGEST_KEY_PROPERTY = "arxivDigestKey"
 DIGEST_DATE_PROPERTY = "arxivDigestDate"
 GOOGLE_DOC_MIME = "application/vnd.google-apps.document"
@@ -165,6 +171,53 @@ def _ids_from_column(values: list[list[str]], tab: str) -> set[str]:
     return {row[0].strip() for row in values[1:] if row and row[0].strip()}
 
 
+def fit_cell(value, limit: int = MAX_CELL_CHARS):
+    """Truncate a string so it fits in one Sheets cell; other types pass through."""
+    if not isinstance(value, str) or len(value) <= limit:
+        return value
+    marker = " …[truncated]"
+    return value[: limit - len(marker)] + marker
+
+
+def _upgrade_header(sheets, spreadsheet_id: str, tab: str) -> None:
+    """Extend an older header row (a strict prefix of SHEET_HEADER) in place.
+
+    Only the missing header cells are written. A header that disagrees with
+    SHEET_HEADER is never overwritten: new columns would otherwise land under
+    someone else's column names.
+    """
+    result = sheets.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id, range=f"{tab}!1:1"
+    ).execute()
+    current = [str(cell).strip() for cell in (result.get("values") or [[]])[0]]
+    while current and not current[-1]:
+        current.pop()
+    if current[: len(SHEET_HEADER)] == SHEET_HEADER:
+        return  # up to date; extra columns to the right are left alone
+    if current != SHEET_HEADER[: len(current)]:
+        raise RuntimeError(
+            f"{tab} header row {current} does not match the expected layout "
+            f"{SHEET_HEADER}; refusing to write into an unknown layout."
+        )
+    start = len(current)
+    sheets.spreadsheets().values().update(
+        spreadsheetId=spreadsheet_id,
+        range=f"{tab}!{_column_letter(start + 1)}1",
+        valueInputOption="RAW",
+        body={"values": [SHEET_HEADER[start:]]},
+    ).execute()
+    print(f"[Sheets] Added header columns {SHEET_HEADER[start:]} to {tab}.")
+
+
+def _column_letter(index: int) -> str:
+    """1 -> A, 26 -> Z, 27 -> AA."""
+    letters = ""
+    while index:
+        index, rem = divmod(index - 1, 26)
+        letters = chr(ord("A") + rem) + letters
+    return letters
+
+
 def ensure_sheet_and_get_existing_ids(
     credentials, spreadsheet_id: str, tab: str,
     *, service_factory: ServiceFactory = build_service, sleep=time.sleep,
@@ -190,7 +243,10 @@ def ensure_sheet_and_get_existing_ids(
                 body={"values": [SHEET_HEADER]},
             ).execute()
             return set()
-        return _ids_from_column(values, tab)
+        existing = _ids_from_column(values, tab)
+        # Writing only the missing header cells is idempotent, so retrying is safe.
+        _upgrade_header(sheets, spreadsheet_id, tab)
+        return existing
 
     return run_with_retry(attempt, "Sheets read", sleep=sleep)
 
@@ -218,7 +274,7 @@ def append_new_rows(
         paper_id = str(row[0]).strip()
         if paper_id and paper_id not in seen:
             seen.add(paper_id)
-            unique_rows.append(row)
+            unique_rows.append([fit_cell(cell) for cell in row])
     if not unique_rows:
         return SheetsResult(requested=0, already_present=0, appended=0)
 

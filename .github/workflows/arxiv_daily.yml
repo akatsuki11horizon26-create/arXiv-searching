@@ -2,7 +2,7 @@ name: Daily arXiv Physics Review to Drive
 
 on:
   schedule:
-    - cron: '30 2 * * *' # 11:30 JST
+    - cron: '30 2 * * *' # 11:30 JST nominal; GitHub often starts it hours late (see README)
   workflow_dispatch:
 
 permissions:

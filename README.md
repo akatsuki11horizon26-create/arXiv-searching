@@ -4,7 +4,8 @@ A GitHub Actions pipeline that collects new papers from eight arXiv categories, 
 
 ## Schedule
 
-- Daily at 02:30 UTC / 11:30 JST
+- Scheduled for 02:30 UTC / 11:30 JST. GitHub starts scheduled workflows late under load; between 2026-12-05 and 12-07 the actual start was 10:42–11:54 UTC (19:42–20:54 JST). Anything that needs the day's results by a fixed time should trigger the workflow itself (see below) instead of relying on the schedule.
+- On-demand execution via the API (used by the daily review task when today's rows are missing): `POST /repos/{owner}/{repo}/actions/workflows/arxiv_daily.yml/dispatches` with `ref=main`. Runs are serialized by the workflow's `concurrency` group, and a run that finds no new IDs exits in under a minute.
 - Manual execution: GitHub Actions → **Daily arXiv Physics Review to Drive** → **Run workflow**
 
 ## Repository secrets
@@ -27,6 +28,14 @@ Enable the Google Drive API and Google Sheets API in the Google Cloud project. C
 - Gemini (`gemini-3.5-flash-lite`, free tier) scores all new papers (1–5) and produces an index summary.
 - Gemini then reviews papers scoring 4 or 5, plus **all** papers tagged `physics.soc-ph` or `cond-mat.soft` regardless of score.
 - An incomplete or invalid Stage 1 response fails the run rather than silently assigning a low score.
+
+## `Master_Index` columns
+
+`arxiv_id, title, primary_cat, all_cats, submit_date, relevance_score, stage1_summary, abs_url, processed_date, authors, abstract`
+
+- `relevance_score` and `stage1_summary` are Gemini output. Everything else comes from arXiv (RSS, or the API fallback) verbatim, so reviewers can check the Gemini drafts against the source abstract without fetching arxiv.org.
+- `authors` and `abstract` were added on 2026-12-08. When an older sheet is opened, only the missing header cells (`J1:K1`) are written; rows added before that date keep those columns empty. A header that disagrees with this layout is never overwritten; the run fails instead.
+- Cells are capped at 45,000 characters (Sheets rejects >50,000); only very long author lists are affected.
 
 ## Saving to Drive and Sheets (`storage.py`)
 
