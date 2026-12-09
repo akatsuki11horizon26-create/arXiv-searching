@@ -320,6 +320,101 @@ def append_new_rows(
 
 
 # --------------------------------------------------------------------------
+# Backfill of verbatim arXiv metadata (authors / abstract)
+# --------------------------------------------------------------------------
+
+_DATE_COL = _column_letter(SHEET_HEADER.index("processed_date") + 1)
+_AUTHORS_COL = _column_letter(SHEET_HEADER.index("authors") + 1)
+_ABSTRACT_COL = _column_letter(SHEET_HEADER.index("abstract") + 1)
+# values.batchUpdate accepts many ranges per call; keep requests modest.
+MAX_RANGES_PER_BATCH = 500
+
+
+def _cell(values: list[list], index: int, column: int = 0) -> str:
+    if index < len(values) and len(values[index]) > column:
+        return str(values[index][column]).strip()
+    return ""
+
+
+def find_rows_missing_metadata(
+    credentials, spreadsheet_id: str, tab: str, since_date: str,
+    *, service_factory: ServiceFactory = build_service, sleep=time.sleep,
+) -> dict[str, int]:
+    """Map arXiv ID -> sheet row number for rows that still lack an abstract.
+
+    Only rows whose processed_date is on or after ``since_date`` (YYYY-MM-DD)
+    are considered, and only that row span of the authors/abstract columns is
+    read, so the cost does not grow with the age of the ledger.
+    """
+    def attempt(_: int) -> dict[str, int]:
+        sheets = service_factory("sheets", "v4", credentials)
+        ids = _read_indexed_ids(sheets, spreadsheet_id, tab)
+        _ids_from_column(ids, tab)  # validates the header
+        dates = sheets.spreadsheets().values().get(
+            spreadsheetId=spreadsheet_id, range=f"{tab}!{_DATE_COL}:{_DATE_COL}"
+        ).execute().get("values", [])
+        candidates = [
+            index + 1  # 1-based sheet row
+            for index in range(1, len(ids))
+            if _cell(ids, index) and _cell(dates, index) >= since_date
+        ]
+        if not candidates:
+            return {}
+        first, last = min(candidates), max(candidates)
+        metadata = sheets.spreadsheets().values().get(
+            spreadsheetId=spreadsheet_id,
+            range=f"{tab}!{_AUTHORS_COL}{first}:{_ABSTRACT_COL}{last}",
+        ).execute().get("values", [])
+        return {
+            _cell(ids, row - 1): row
+            for row in candidates
+            if not _cell(metadata, row - first, 1)
+        }
+
+    return run_with_retry(attempt, "Sheets backfill read", sleep=sleep)
+
+
+def write_metadata(
+    credentials, spreadsheet_id: str, tab: str,
+    updates: dict[str, tuple[int, str, str]],
+    *, service_factory: ServiceFactory = build_service, sleep=time.sleep,
+) -> int:
+    """Write authors/abstract for ``{arxiv_id: (row, authors, abstract)}``.
+
+    Column A is re-read on every attempt, and a row is written only if it
+    still holds the same arXiv ID, so a sheet that was sorted or edited in the
+    meantime never gets metadata in the wrong row. Writing the same values
+    again is harmless, so retries are safe. Returns the number of rows written.
+    """
+    if not updates:
+        return 0
+
+    def attempt(_: int) -> int:
+        sheets = service_factory("sheets", "v4", credentials)
+        ids = _read_indexed_ids(sheets, spreadsheet_id, tab)
+        _ids_from_column(ids, tab)
+        data = []
+        for paper_id, (row, authors, abstract) in sorted(
+            updates.items(), key=lambda item: item[1][0]
+        ):
+            if _cell(ids, row - 1) != paper_id:
+                print(f"[Sheets backfill] row {row} no longer holds {paper_id}; skipped.")
+                continue
+            data.append({
+                "range": f"{tab}!{_AUTHORS_COL}{row}:{_ABSTRACT_COL}{row}",
+                "values": [[fit_cell(authors), fit_cell(abstract)]],
+            })
+        for start in range(0, len(data), MAX_RANGES_PER_BATCH):
+            sheets.spreadsheets().values().batchUpdate(
+                spreadsheetId=spreadsheet_id,
+                body={"valueInputOption": "RAW", "data": data[start:start + MAX_RANGES_PER_BATCH]},
+            ).execute()
+        return len(data)
+
+    return run_with_retry(attempt, "Sheets backfill write", sleep=sleep)
+
+
+# --------------------------------------------------------------------------
 # Drive
 # --------------------------------------------------------------------------
 

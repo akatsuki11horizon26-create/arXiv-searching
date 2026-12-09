@@ -51,6 +51,37 @@ class SheetsBackend:
         self.faults: list[tuple[str, str, Exception]] = []
         self.clients_built = 0
         self.header_updates: list[str] = []
+        self.batch_writes = 0
+
+    # ---- A1 helpers used by the backfill tests (rows are 1-based, as in Sheets)
+    @staticmethod
+    def _col(letters: str) -> int:
+        index = 0
+        for letter in letters:
+            index = index * 26 + (ord(letter) - ord("A") + 1)
+        return index - 1
+
+    def read_range(self, a1: str) -> list[list[str]]:
+        ref = a1.split("!", 1)[1]
+        m = re.fullmatch(r"([A-Z]+)(\d*):([A-Z]+)(\d*)", ref)
+        c0, c1 = self._col(m.group(1)), self._col(m.group(3))
+        r0 = int(m.group(2) or 1)
+        r1 = int(m.group(4) or len(self.rows))
+        out = []
+        for row in self.rows[r0 - 1:r1]:
+            out.append([str(v) for v in row[c0:c1 + 1]])
+        while out and not any(out[-1]):  # Sheets omits trailing empty rows
+            out.pop()
+        return [[v for v in row] if any(row) else [] for row in out]
+
+    def write_range(self, a1: str, values: list[list]) -> None:
+        ref = a1.split("!", 1)[1]
+        m = re.fullmatch(r"([A-Z]+)(\d+):([A-Z]+)(\d+)", ref)
+        c0, r0 = self._col(m.group(1)), int(m.group(2))
+        for dr, vals in enumerate(values):
+            row = self.rows[r0 - 1 + dr]
+            row.extend([""] * max(0, c0 + len(vals) - len(row)))
+            row[c0:c0 + len(vals)] = list(vals)
 
     def _maybe_fail(self, op: str, apply):
         for i, (fault_op, mode, exc) in enumerate(self.faults):
@@ -78,9 +109,19 @@ class FakeSheets:
             return Req(lambda: {"sheets": [{"properties": {"title": t}} for t in b.tabs]})
         if range.endswith("!1:1"):
             return Req(lambda: {"values": [list(b.rows[0])]} if b.rows else {})
-        return Req(lambda: b._maybe_fail("get", lambda: {"values": [[r[0]] for r in b.rows]}))
+        if range.endswith("!A:A"):
+            return Req(lambda: b._maybe_fail("get", lambda: {"values": [[r[0]] for r in b.rows]}))
+        return Req(lambda: b._maybe_fail("get", lambda: {"values": b.read_range(range)}))
 
     def batchUpdate(self, spreadsheetId, body):
+        if "data" in body:  # values().batchUpdate
+            def write():
+                for item in body["data"]:
+                    self.b.write_range(item["range"], item["values"])
+                self.b.batch_writes += 1
+                return {}
+            return Req(lambda: self.b._maybe_fail("batchUpdate", write))
+
         def apply():
             self.b.tabs.add(body["requests"][0]["addSheet"]["properties"]["title"])
             return {}
@@ -409,3 +450,76 @@ def test_append_truncates_oversized_author_list():
     assert len(written) == len(storage.SHEET_HEADER)
     assert len(written[9]) == storage.MAX_CELL_CHARS
     assert written[10] == "abstract"
+
+
+# ------------------------------------------------------------ metadata backfill
+
+def full_row(pid, date, authors="", abstract=""):
+    return [pid, "t", "cat", "cat", "d", 5, "s", "u", date, authors, abstract]
+
+
+def test_find_rows_missing_metadata_only_looks_at_recent_rows():
+    backend = SheetsBackend(rows=HEADER_ROW + [
+        full_row("2611.00001", "2026-11-20"),            # too old: ignored
+        full_row("2612.00001", "2026-12-08"),            # missing
+        full_row("2612.00002", "2026-12-08", "A", "abs"),  # complete
+        ledger("2612.00003")[0][:9],                     # legacy 9-column row
+    ])
+    backend.rows[4][8] = "2026-12-09"
+    missing = storage.find_rows_missing_metadata(
+        None, "sid", TAB, "2026-12-02",
+        service_factory=sheets_factory(backend), sleep=NO_SLEEP,
+    )
+    assert missing == {"2612.00001": 3, "2612.00003": 5}
+
+
+def test_find_rows_missing_metadata_handles_trailing_complete_rows():
+    backend = SheetsBackend(rows=HEADER_ROW + [
+        full_row("2612.00001", "2026-12-08"),
+        full_row("2612.00002", "2026-12-09", "A", "abs"),
+    ])
+    missing = storage.find_rows_missing_metadata(
+        None, "sid", TAB, "2026-12-01",
+        service_factory=sheets_factory(backend), sleep=NO_SLEEP,
+    )
+    assert missing == {"2612.00001": 2}
+
+
+def test_write_metadata_fills_only_rows_that_still_hold_the_id():
+    backend = SheetsBackend(rows=HEADER_ROW + [
+        full_row("2612.00001", "2026-12-08"),
+        full_row("2612.00002", "2026-12-08"),
+    ])
+    written = storage.write_metadata(
+        None, "sid", TAB,
+        {
+            "2612.00001": (2, "Alice, Bob", "Abstract one."),
+            "2612.00009": (3, "X", "row 3 now holds another paper"),
+        },
+        service_factory=sheets_factory(backend), sleep=NO_SLEEP,
+    )
+    assert written == 1
+    assert backend.rows[1][9:11] == ["Alice, Bob", "Abstract one."]
+    assert backend.rows[2][9:11] == ["", ""]
+    assert backend.rows[1][:9] == full_row("2612.00001", "2026-12-08")[:9]  # untouched
+
+
+def test_write_metadata_retries_after_lost_response_without_harm():
+    backend = SheetsBackend(rows=HEADER_ROW + [full_row("2612.00001", "2026-12-08")])
+    backend.faults.append(("batchUpdate", "after", BrokenPipeError(32, "Broken pipe")))
+    written = storage.write_metadata(
+        None, "sid", TAB, {"2612.00001": (2, "A", "abs")},
+        service_factory=sheets_factory(backend), sleep=NO_SLEEP,
+    )
+    assert written == 1
+    assert backend.rows[1][9:11] == ["A", "abs"]
+    assert backend.batch_writes == 2
+
+
+def test_write_metadata_truncates_oversized_cells():
+    backend = SheetsBackend(rows=HEADER_ROW + [full_row("2612.00001", "2026-12-08")])
+    storage.write_metadata(
+        None, "sid", TAB, {"2612.00001": (2, "A" * (storage.MAX_CELL_CHARS + 5), "abs")},
+        service_factory=sheets_factory(backend), sleep=NO_SLEEP,
+    )
+    assert len(backend.rows[1][9]) == storage.MAX_CELL_CHARS

@@ -44,6 +44,10 @@ STAGE2_BATCH_SIZE = 10
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 API_MIN_INTERVAL_SECONDS = 5
 USER_AGENT = "arXiv-Physics-Review-Bot/1.1"
+# Ledger rows processed within this many days get missing authors/abstract
+# filled in (see backfill_metadata). Override with BACKFILL_DAYS (0 disables).
+DEFAULT_BACKFILL_DAYS = 7
+DEFAULT_BACKFILL_MAX_API_LOOKUPS = 600
 # These fields are reviewed regardless of the model relevance score, to avoid
 # filtering out the user's core Social Physics and Active Matter coverage.
 ALWAYS_REVIEW_CATEGORIES = {"physics.soc-ph", "cond-mat.soft"}
@@ -101,6 +105,62 @@ def fetch_rss_entries(categories: list[str]) -> list[dict]:
     return list(papers.values())
 
 
+ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
+API_URL = "https://export.arxiv.org/api/query"
+# arXiv asks API clients to wait 3 seconds between requests.
+API_REQUEST_INTERVAL_SECONDS = 3.2
+
+
+def paper_from_atom(entry: ET.Element) -> dict | None:
+    """Convert one arXiv API (Atom) entry to the pipeline's paper dict."""
+    ns = ATOM_NS
+    raw_id = entry.findtext("atom:id", default="", namespaces=ns)
+    # The API reports a bad request as an entry whose id is an error URL
+    # (e.g. .../api/errors#incorrect_id_format_for_<id>); that is not a paper.
+    if "/api/errors" in raw_id:
+        return None
+    paper_id = normalize_arxiv_id(raw_id)
+    if not paper_id:
+        return None
+    cats = [
+        node.attrib.get("term", "")
+        for node in entry.findall("atom:category", ns)
+        if node.attrib.get("term")
+    ]
+    authors = ", ".join(
+        node.findtext("atom:name", default="", namespaces=ns)
+        for node in entry.findall("atom:author", ns)
+    )
+    return {
+        "arxiv_id": paper_id,
+        "title": clean_text(entry.findtext("atom:title", default="", namespaces=ns)),
+        "authors": authors,
+        "primary_cat": cats[0] if cats else "",
+        "all_cats": sorted(set(cats)),
+        "submit_date": entry.findtext("atom:published", default="", namespaces=ns),
+        "abstract": clean_text(entry.findtext("atom:summary", default="", namespaces=ns)),
+        "abs_url": f"https://arxiv.org/abs/{paper_id}",
+        "pdf_url": f"https://arxiv.org/pdf/{paper_id}.pdf",
+    }
+
+
+def fetch_api_entries(params: dict) -> list[ET.Element]:
+    """One arXiv API request with bounded retries; returns the Atom entries."""
+    url = f"{API_URL}?{urllib.parse.urlencode(params)}"
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    xml_bytes = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=45) as response:
+                xml_bytes = response.read()
+            break
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(5 * (2 ** attempt))
+    return ET.fromstring(xml_bytes).findall("atom:entry", ATOM_NS)
+
+
 def fetch_api_fallback(categories: list[str], days_back: int = 4) -> list[dict]:
     """Fetch recent papers through arXiv API; respect its 3-second request interval."""
     now = datetime.now(timezone.utc)
@@ -114,59 +174,49 @@ def fetch_api_fallback(categories: list[str], days_back: int = 4) -> list[dict]:
     papers: dict[str, dict] = {}
     offset, page_size = 0, 100
     while True:
-        params = urllib.parse.urlencode({
+        entries = fetch_api_entries({
             "search_query": query,
             "start": offset,
             "max_results": page_size,
             "sortBy": "submittedDate",
             "sortOrder": "descending",
         })
-        url = f"https://export.arxiv.org/api/query?{params}"
-        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        xml_bytes = None
-        for attempt in range(3):
-            try:
-                with urllib.request.urlopen(request, timeout=45) as response:
-                    xml_bytes = response.read()
-                break
-            except Exception:
-                if attempt == 2:
-                    raise
-                time.sleep(5 * (2 ** attempt))
-        root = ET.fromstring(xml_bytes)
-        ns = {"atom": "http://www.w3.org/2005/Atom"}
-        entries = root.findall("atom:entry", ns)
         if not entries:
             break
         for entry in entries:
-            paper_id = normalize_arxiv_id(entry.findtext("atom:id", default="", namespaces=ns))
-            if not paper_id or paper_id in papers:
-                continue
-            cats = [
-                node.attrib.get("term", "")
-                for node in entry.findall("atom:category", ns)
-                if node.attrib.get("term")
-            ]
-            authors = ", ".join(
-                node.findtext("atom:name", default="", namespaces=ns)
-                for node in entry.findall("atom:author", ns)
-            )
-            papers[paper_id] = {
-                "arxiv_id": paper_id,
-                "title": clean_text(entry.findtext("atom:title", default="", namespaces=ns)),
-                "authors": authors,
-                "primary_cat": cats[0] if cats else "",
-                "all_cats": sorted(set(cats)),
-                "submit_date": entry.findtext("atom:published", default="", namespaces=ns),
-                "abstract": clean_text(entry.findtext("atom:summary", default="", namespaces=ns)),
-                "abs_url": f"https://arxiv.org/abs/{paper_id}",
-                "pdf_url": f"https://arxiv.org/pdf/{paper_id}.pdf",
-            }
+            paper = paper_from_atom(entry)
+            if paper and paper["arxiv_id"] not in papers:
+                papers[paper["arxiv_id"]] = paper
         if len(entries) < page_size:
             break
         offset += page_size
-        time.sleep(3.2)
+        time.sleep(API_REQUEST_INTERVAL_SECONDS)
     return list(papers.values())
+
+
+def fetch_api_by_ids(paper_ids: list[str], chunk_size: int = 100) -> dict[str, dict]:
+    """Look up specific papers through the arXiv API ``id_list`` query."""
+    found: dict[str, dict] = {}
+    for start in range(0, len(paper_ids), chunk_size):
+        if start:
+            time.sleep(API_REQUEST_INTERVAL_SECONDS)
+        chunk = paper_ids[start:start + chunk_size]
+        wanted = set(chunk)
+        try:
+            entries = fetch_api_entries({
+                "id_list": ",".join(chunk), "start": 0, "max_results": len(chunk),
+            })
+        except Exception as error:
+            # Keep the chunks already fetched; the next run retries the rest.
+            print(f"[arXiv API] id_list lookup stopped: {type(error).__name__}: {error}")
+            break
+        for entry in entries:
+            paper = paper_from_atom(entry)
+            # The API answers an unknown ID with an error entry; keep only
+            # entries that map back to an ID that was asked for.
+            if paper and paper["arxiv_id"] in wanted and paper["abstract"]:
+                found[paper["arxiv_id"]] = paper
+    return found
 
 
 def ledger_row(paper: dict, stage1_result: dict, date_str_jst: str) -> list:
@@ -477,6 +527,60 @@ def generate_detailed_review_stage2(
             time.sleep(API_MIN_INTERVAL_SECONDS)
     return "\n\n---\n\n".join(sections) + "\n"
 
+def backfill_metadata(
+    credentials, spreadsheet_id: str, fetched: list[dict], date_str_jst: str,
+) -> None:
+    """Fill empty authors/abstract cells of recent ledger rows. Best effort.
+
+    Rows written before the ledger stored this metadata (or by a run that
+    lacked it) are filled from today's feed first, which costs no request,
+    and then from the arXiv API ``id_list`` query, newest rows first. Any
+    failure is logged and ignored: the review itself is already saved.
+    """
+    try:
+        days = int(os.environ.get("BACKFILL_DAYS") or DEFAULT_BACKFILL_DAYS)
+        max_api = int(
+            os.environ.get("BACKFILL_MAX_API_LOOKUPS") or DEFAULT_BACKFILL_MAX_API_LOOKUPS
+        )
+        if days <= 0:
+            print("[Backfill] disabled (BACKFILL_DAYS=0).")
+            return
+        today = datetime.strptime(date_str_jst, "%Y-%m-%d")
+        since = (today - timedelta(days=days)).strftime("%Y-%m-%d")
+        missing = storage.find_rows_missing_metadata(
+            credentials, spreadsheet_id, SHEET_TAB_NAME, since
+        )
+        if not missing:
+            print(f"[Backfill] no rows since {since} lack an abstract.")
+            return
+        feed = {paper["arxiv_id"]: paper for paper in fetched if paper.get("abstract")}
+        found = {pid: feed[pid] for pid in missing if pid in feed}
+        remaining = sorted(
+            (pid for pid in missing if pid not in found),
+            key=lambda pid: missing[pid], reverse=True,
+        )[:max(0, max_api)]
+        from_api = 0
+        if remaining:
+            try:
+                api_found = fetch_api_by_ids(remaining)
+                from_api = len(api_found)
+                found.update(api_found)
+            except Exception as error:  # keep what the feed already gave us
+                print(f"[Backfill] arXiv API lookup failed: {type(error).__name__}: {error}")
+        updates = {
+            pid: (missing[pid], paper.get("authors", ""), paper["abstract"])
+            for pid, paper in found.items()
+        }
+        written = storage.write_metadata(credentials, spreadsheet_id, SHEET_TAB_NAME, updates)
+        print(
+            f"[Backfill] rows since {since} lacking an abstract: {len(missing)}; "
+            f"from feed: {len(found) - from_api}; from API: {from_api}; "
+            f"written: {written}; still missing: {len(missing) - written}"
+        )
+    except Exception as error:
+        print(f"[Backfill] skipped after error: {type(error).__name__}: {error}")
+
+
 def main() -> None:
     required = ["GOOGLE_OAUTH_TOKEN", "GEMINI_API_KEY", "DRIVE_FOLDER_ID", "SPREADSHEET_ID"]
     missing = [name for name in required if not os.environ.get(name)]
@@ -503,10 +607,21 @@ def main() -> None:
 
     new_papers = [paper for paper in fetched if paper["arxiv_id"] not in existing_ids]
     print(f"Fetched: {len(fetched)}; new: {len(new_papers)}")
-    if not new_papers:
-        print("No new papers. Exiting successfully.")
-        return
+    if new_papers:
+        review_and_save(credentials, spreadsheet_id, folder_id, new_papers, date_str_jst)
+    else:
+        print("No new papers to review.")
 
+    # Runs after the review so a backfill problem can never cost a day's
+    # review; it is also the only work done by a run that found nothing new.
+    backfill_metadata(credentials, spreadsheet_id, fetched, date_str_jst)
+
+
+def review_and_save(
+    credentials, spreadsheet_id: str, folder_id: str,
+    new_papers: list[dict], date_str_jst: str,
+) -> None:
+    """Gemini Stage 1/2 for the new papers, then save the Doc and the ledger."""
     # A digest for exactly this set of unindexed papers may already exist if
     # a previous run saved the Doc but failed before the Sheets write. Reuse
     # it instead of spending free-tier Gemini quota on Stage 2 again.
