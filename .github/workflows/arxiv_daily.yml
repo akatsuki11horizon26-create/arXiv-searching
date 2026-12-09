@@ -2,8 +2,21 @@ name: Daily arXiv Physics Review to Drive
 
 on:
   schedule:
-    - cron: '30 2 * * *' # 11:30 JST
+    # arXiv's RSS feed refreshes once a day around midnight US Eastern time
+    # (14:00 JST in winter, 13:00 JST in summer; on 2026-12-09 it was still
+    # stale at 13:08 JST and fresh at 15:37 JST), and only announcement days
+    # (JST Mon-Fri) bring new papers. Poll hourly from 14:17 to 23:17 JST:
+    # GitHub starts scheduled runs late (8-11 h observed in Dec 2026) or drops
+    # them, so one slot is not enough. A run that finds nothing new only runs
+    # the abstract backfill and exits in about a minute. Minute :17 avoids the
+    # top-of-hour congestion.
+    - cron: '17 5-14 * * 1-5'
   workflow_dispatch:
+    inputs:
+      backfill_days:
+        description: 'Fill missing authors/abstract for ledger rows processed within this many days (0 disables)'
+        required: false
+        default: '7'
 
 permissions:
   contents: read
@@ -37,4 +50,6 @@ jobs:
           SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
           # Flush logs immediately so step timestamps reflect real progress.
           PYTHONUNBUFFERED: "1"
+          # Empty on scheduled runs; main.py then uses its default (7 days).
+          BACKFILL_DAYS: ${{ inputs.backfill_days }}
         run: python main.py

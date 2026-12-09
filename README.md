@@ -4,8 +4,12 @@ A GitHub Actions pipeline that collects new papers from eight arXiv categories, 
 
 ## Schedule
 
-- Daily at 02:30 UTC / 11:30 JST
-- Manual execution: GitHub Actions → **Daily arXiv Physics Review to Drive** → **Run workflow**
+- arXiv's RSS feed refreshes once a day around midnight US Eastern time (14:00 JST in winter, 13:00 JST in summer). Before that, it still lists the previous announcement: on 2026-12-09 a run at 13:08 JST found 0 new papers and one at 15:37 JST found 275.
+- The workflow therefore polls hourly from 14:17 to 23:17 JST on JST weekdays (`17 5-14 * * 1-5`, UTC). The first run after the feed refreshes does the review; later runs find nothing new, run only the backfill below, and exit in about a minute. Runs are serialized by the workflow's `concurrency` group.
+- GitHub starts scheduled runs late under load (8–11 hours observed in early December 2026) and can skip them. Polling makes it likely that at least one slot runs, not that it runs on time. Anything that needs the day's results by a fixed time should trigger the workflow itself:
+  - API: `POST /repos/{owner}/{repo}/actions/workflows/arxiv_daily.yml/dispatches` with `ref=main` (used by the daily review task when today's rows are missing). Optional input `backfill_days` (default 7).
+  - Manual: GitHub Actions → **Daily arXiv Physics Review to Drive** → **Run workflow**.
+- GitHub disables scheduled workflows in a public repository after 60 days without repository activity; re-enable it from the Actions tab if that happens.
 
 ## Repository secrets
 
@@ -27,6 +31,18 @@ Enable the Google Drive API and Google Sheets API in the Google Cloud project. C
 - Gemini (`gemini-3.5-flash-lite`, free tier) scores all new papers (1–5) and produces an index summary.
 - Gemini then reviews papers scoring 4 or 5, plus **all** papers tagged `physics.soc-ph` or `cond-mat.soft` regardless of score.
 - An incomplete or invalid Stage 1 response fails the run rather than silently assigning a low score.
+
+## `Master_Index` columns
+
+`arxiv_id, title, primary_cat, all_cats, submit_date, relevance_score, stage1_summary, abs_url, processed_date, authors, abstract`
+
+- `relevance_score` and `stage1_summary` are Gemini output. Everything else comes from arXiv (RSS, or the API fallback) verbatim, so reviewers can check the Gemini drafts against the source abstract without fetching arxiv.org.
+- `authors` and `abstract` were added on 2026-12-08. When an older sheet is opened, only the missing header cells (`J1:K1`) are written. A header that disagrees with this layout is never overwritten; the run fails instead.
+- **Backfill.** Every run, after the review is saved (or when nothing new was found), rows processed within the last `BACKFILL_DAYS` days (default 7; `0` disables) whose `abstract` is empty get `authors`/`abstract` filled in:
+  1. from the feed the run just read (no extra request), then
+  2. from the arXiv API `id_list` query, newest rows first, at most `BACKFILL_MAX_API_LOOKUPS` papers (default 600) per run, 100 IDs per request, 3.2 s apart.
+  Only columns J and K of those rows are written, and only after re-reading column A confirms the row still holds the same arXiv ID. A backfill error is logged (`[Backfill] ...`) and never fails the run. For older rows, run the workflow manually with a larger `backfill_days`.
+- Cells are capped at 45,000 characters (Sheets rejects >50,000); only very long author lists are affected.
 
 ## Saving to Drive and Sheets (`storage.py`)
 
