@@ -24,6 +24,19 @@ Add these four values under **Settings → Secrets and variables → Actions →
 
 Enable the Google Drive API and Google Sheets API in the Google Cloud project. Configure the OAuth consent screen and authorize the Google account that owns the destination Drive folder and spreadsheet. Generate the OAuth token with the Drive and Sheets scopes used by `main.py`.
 
+## Renewing the Google OAuth token
+
+If a run fails with `invalid_grant: Token has been expired or revoked`, Google no longer accepts the refresh token in `GOOGLE_OAUTH_TOKEN`. A new browser consent is required; no CI job can do that for you. On your own computer, in this repository:
+
+```
+pip install google-auth-oauthlib
+python scripts/refresh_google_token.py --upload --run
+```
+
+This opens Google's consent page (sign in with the account that owns the Drive folder and spreadsheet), writes a new `token.json`, updates the secret with `gh secret set`, and starts the workflow. The OAuth client is read from `credentials.json` (or `--client-secrets PATH`); without one, the client ID/secret inside your old `token.json` is reused.
+
+**Why it expires:** while the OAuth consent screen is in **Testing** status, Google expires refresh tokens after 7 days. (The switch to user OAuth was committed on 2026-12-04 07:14 UTC; the last successful run was 2026-12-11 06:37 UTC and the first `invalid_grant` failure 2026-12-11 22:02 UTC, which fits this limit, though Google's error does not say which cause applies.) To stop the weekly expiry, set Google Cloud Console → APIs & Services → OAuth consent screen → Publishing status to **In production**. Unverified apps with the `drive` scope then show a warning screen at consent, but you can still proceed for your own account.
+
 ## Behavior
 
 - Categories: `physics.soc-ph`, `cond-mat.soft`, `physics.bio-ph`, `cond-mat.stat-mech`, `nlin.AO`, `physics.flu-dyn`, `cs.RO`, and `cs.MA`.

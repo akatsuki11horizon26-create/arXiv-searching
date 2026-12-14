@@ -20,6 +20,7 @@ import feedparser
 from google import genai
 from google.genai import types
 from google.oauth2.credentials import Credentials
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 
 import storage
@@ -233,6 +234,20 @@ def ledger_row(paper: dict, stage1_result: dict, date_str_jst: str) -> list:
     ]
 
 
+# Keep in sync with scripts/refresh_google_token.py (checked by a test).
+GOOGLE_SCOPES = [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/spreadsheets",
+]
+
+TOKEN_RENEWAL_HINT = (
+    "Renew it on your own computer with `python scripts/refresh_google_token.py "
+    "--upload --run` (see README: Renewing the Google OAuth token). If the "
+    "OAuth consent screen is in 'Testing' status, Google expires refresh "
+    "tokens after 7 days; publishing the app ('In production') removes that limit."
+)
+
+
 def get_google_credentials() -> Credentials:
     """Load user-authorized OAuth credentials and refresh the access token.
 
@@ -246,20 +261,28 @@ def get_google_credentials() -> Credentials:
 
     credentials = Credentials.from_authorized_user_info(
         json.loads(raw_token),
-        scopes=[
-            "https://www.googleapis.com/auth/drive",
-            "https://www.googleapis.com/auth/spreadsheets",
-        ],
+        scopes=GOOGLE_SCOPES,
     )
     if not credentials.valid:
         if not credentials.expired or not credentials.refresh_token:
             raise RuntimeError(
                 "Google OAuth credentials are invalid or lack a refresh token. "
-                "Re-run the local OAuth authorization and update GOOGLE_OAUTH_TOKEN."
+                + TOKEN_RENEWAL_HINT
             )
         # Network failures during refresh are retried; RefreshError
         # (e.g. revoked token) is not, so it still fails fast.
-        storage.run_with_retry(lambda _: credentials.refresh(Request()), "OAuth refresh")
+        try:
+            storage.run_with_retry(
+                lambda _: credentials.refresh(Request()), "OAuth refresh"
+            )
+        except RefreshError as error:
+            if "invalid_grant" not in str(error):
+                raise
+            print(f"::error title=Google OAuth token expired or revoked::{TOKEN_RENEWAL_HINT}")
+            raise RuntimeError(
+                "GOOGLE_OAUTH_TOKEN was rejected by Google (invalid_grant: the "
+                "refresh token expired or was revoked). " + TOKEN_RENEWAL_HINT
+            ) from error
     return credentials
 
 
