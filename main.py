@@ -48,6 +48,10 @@ USER_AGENT = "arXiv-Physics-Review-Bot/1.1"
 # filled in (see backfill_metadata). Override with BACKFILL_DAYS (0 disables).
 DEFAULT_BACKFILL_DAYS = 7
 DEFAULT_BACKFILL_MAX_API_LOOKUPS = 600
+# CATCHUP_DAYS > 0 also pulls papers submitted in that many past days from the
+# arXiv API, to recover an announcement the RSS feed no longer lists (the feed
+# only shows the latest one). Capped to keep a run within the Gemini free tier.
+MAX_CATCHUP_DAYS = 14
 # These fields are reviewed regardless of the model relevance score, to avoid
 # filtering out the user's core Social Physics and Active Matter coverage.
 ALWAYS_REVIEW_CATEGORIES = {"physics.soc-ph", "cond-mat.soft"}
@@ -217,6 +221,29 @@ def fetch_api_by_ids(paper_ids: list[str], chunk_size: int = 100) -> dict[str, d
             if paper and paper["arxiv_id"] in wanted and paper["abstract"]:
                 found[paper["arxiv_id"]] = paper
     return found
+
+
+def catchup_days_from_env() -> int:
+    raw = (os.environ.get("CATCHUP_DAYS") or "0").strip()
+    try:
+        days = int(raw)
+    except ValueError:
+        raise ValueError(f"CATCHUP_DAYS must be an integer, got {raw!r}") from None
+    if not 0 <= days <= MAX_CATCHUP_DAYS:
+        raise ValueError(f"CATCHUP_DAYS must be between 0 and {MAX_CATCHUP_DAYS}, got {days}")
+    return days
+
+
+def merge_papers(primary: list[dict], extra: list[dict]) -> list[dict]:
+    """Union by arXiv ID; ``primary`` entries win, categories are combined."""
+    papers = {paper["arxiv_id"]: dict(paper) for paper in primary}
+    for paper in extra:
+        key = paper["arxiv_id"]
+        if key in papers:
+            papers[key]["all_cats"] = sorted(set(papers[key]["all_cats"]) | set(paper["all_cats"]))
+        else:
+            papers[key] = paper
+    return list(papers.values())
 
 
 def ledger_row(paper: dict, stage1_result: dict, date_str_jst: str) -> list:
@@ -587,6 +614,7 @@ def main() -> None:
     if missing:
         raise RuntimeError(f"Missing required environment variables: {', '.join(missing)}")
 
+    catchup_days = catchup_days_from_env()
     date_str_jst = datetime.now(JST).strftime("%Y-%m-%d")
     credentials = get_google_credentials()
     spreadsheet_id = os.environ["SPREADSHEET_ID"]
@@ -604,6 +632,13 @@ def main() -> None:
     except Exception as error:
         print(f"RSS failed ({error}); falling back to arXiv API.")
         fetched = fetch_api_fallback(CATEGORIES)
+
+    if catchup_days:
+        # A failure here fails the run: a catch-up is requested on purpose, and
+        # reviewing only the feed would look like the gap had been filled.
+        caught_up = fetch_api_fallback(CATEGORIES, days_back=catchup_days)
+        print(f"[Catch-up] arXiv API, submitted in the last {catchup_days} days: {len(caught_up)}")
+        fetched = merge_papers(fetched, caught_up)
 
     new_papers = [paper for paper in fetched if paper["arxiv_id"] not in existing_ids]
     print(f"Fetched: {len(fetched)}; new: {len(new_papers)}")

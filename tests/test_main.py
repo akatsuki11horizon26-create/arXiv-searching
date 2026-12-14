@@ -200,3 +200,32 @@ def test_fetch_api_by_ids_returns_partial_results_on_failure(monkeypatch):
     found = main.fetch_api_by_ids(["2612.13672", "2612.00002"], chunk_size=1)
     assert list(found) == ["2612.13672"]
     assert calls == ["2612.13672", "2612.00002"]
+
+
+def test_catchup_days_defaults_to_zero(monkeypatch):
+    monkeypatch.delenv("CATCHUP_DAYS", raising=False)
+    assert main.catchup_days_from_env() == 0
+    monkeypatch.setenv("CATCHUP_DAYS", "")
+    assert main.catchup_days_from_env() == 0
+
+
+def test_catchup_days_rejects_bad_values(monkeypatch):
+    for bad in ("abc", "-1", str(main.MAX_CATCHUP_DAYS + 1)):
+        monkeypatch.setenv("CATCHUP_DAYS", bad)
+        with pytest.raises(ValueError):
+            main.catchup_days_from_env()
+    monkeypatch.setenv("CATCHUP_DAYS", " 6 ")
+    assert main.catchup_days_from_env() == 6
+
+
+def test_merge_papers_keeps_feed_entry_and_adds_api_only_papers():
+    feed = [{"arxiv_id": "2612.00001", "title": "feed", "all_cats": ["cond-mat.soft"]}]
+    api = [
+        {"arxiv_id": "2612.00001", "title": "api", "all_cats": ["nlin.AO"]},
+        {"arxiv_id": "2612.00002", "title": "missed", "all_cats": ["physics.soc-ph"]},
+    ]
+    merged = {paper["arxiv_id"]: paper for paper in main.merge_papers(feed, api)}
+    assert merged["2612.00001"]["title"] == "feed"
+    assert merged["2612.00001"]["all_cats"] == ["cond-mat.soft", "nlin.AO"]
+    assert merged["2612.00002"]["title"] == "missed"
+    assert feed[0]["all_cats"] == ["cond-mat.soft"]

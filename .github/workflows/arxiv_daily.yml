@@ -17,6 +17,10 @@ on:
         description: 'Fill missing authors/abstract for ledger rows processed within this many days (0 disables)'
         required: false
         default: '7'
+      catchup_days:
+        description: 'Also fetch papers submitted within this many past days from the arXiv API, to recover a missed announcement (0-14, 0 disables)'
+        required: false
+        default: '0'
 
 permissions:
   contents: read
@@ -52,4 +56,6 @@ jobs:
           PYTHONUNBUFFERED: "1"
           # Empty on scheduled runs; main.py then uses its default (7 days).
           BACKFILL_DAYS: ${{ inputs.backfill_days }}
+          # Empty on scheduled runs; main.py then treats it as 0 (no catch-up).
+          CATCHUP_DAYS: ${{ inputs.catchup_days }}
         run: python main.py
